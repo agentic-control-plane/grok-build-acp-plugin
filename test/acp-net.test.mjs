@@ -92,20 +92,39 @@ test('3. NO_PROXY match goes direct, still trusting caFile', TLS, async () => {
   assert.equal(proxy.connects.length, connectsBefore)
 })
 
-test('4. a proxy refusal (407) is reported and nothing else is tried', TLS, async () => {
+test('4. a proxy refusal (407) falls back to a direct connection', TLS, async () => {
   respond = ALLOW
   const dir = netDir({ proxy: proxy.url, caFile: CERT })
   const seenBefore = gateway.seen.length
+  const connectsBefore = proxy.connects.length
   proxy.status = 407
   try {
+    const res = await acpFetch(`${gateway.base}/govern/tool-use`, makeInit(), { env: {}, dir })
+    assert.equal(res.status, 200)
+  } finally {
+    proxy.status = 200
+  }
+  assert.equal(proxy.connects.length - connectsBefore, 1, 'the proxy was asked once')
+  assert.equal(gateway.seen.length - seenBefore, 1, 'the request arrived directly')
+})
+
+test('4b. a proxy refusal (403) with no direct route names the proxy and both failures', TLS, async () => {
+  const dir = netDir({ proxy: proxy.url, caFile: CERT })
+  const connectsBefore = proxy.connects.length
+  proxy.status = 403
+  try {
     await assert.rejects(
-      acpFetch(`${gateway.base}/govern/tool-use`, makeInit(), { env: {}, dir }),
-      /proxy 127\.0\.0\.1:\d+ refused the connection \(HTTP 407\)/,
+      acpFetch('https://127.0.0.1:1/govern/tool-use', makeInit(), { env: {}, dir }),
+      (err) => {
+        assert.match(err.message, /proxy 127\.0\.0\.1:\d+ refused the connection \(HTTP 403\); direct connection also failed/)
+        assert.equal(err.httpStatus, undefined, 'a proxy refusal is never an answer from ACP')
+        return true
+      },
     )
   } finally {
     proxy.status = 200
   }
-  assert.equal(gateway.seen.length, seenBefore)
+  assert.equal(proxy.connects.length - connectsBefore, 1)
 })
 
 test('5. an unreachable proxy falls back to a direct connection', TLS, async () => {

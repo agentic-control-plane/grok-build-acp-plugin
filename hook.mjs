@@ -63,7 +63,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // How long the proxy gets to accept the CONNECT before the request goes
 // direct instead (a laptop that left the office network still has the
-// office proxy in network.json).
+// office proxy in network.json). A proxy that answers the CONNECT with a
+// refusal (407, 403, any non-2xx) also gets one direct attempt, inside the
+// same abort budget; a refusal from the proxy is never ACP's own answer.
 const NET_PROXY_CONNECT_MS = 1000;
 
 // A CA file larger than this is not read: a certificate bundle is far
@@ -213,7 +215,9 @@ function netProxyConnect(http, route, signal) {
     req.once("connect", (res, socket, head) => {
       if (res.statusCode < 200 || res.statusCode > 299) {
         socket.destroy();
-        finish(reject, new Error(`proxy ${route.proxy.label} refused the connection (HTTP ${res.statusCode})`));
+        const e = new Error(`proxy ${route.proxy.label} refused the connection (HTTP ${res.statusCode})`);
+        e.proxyRefused = true;
+        finish(reject, e);
         return;
       }
       if (head && head.length) socket.unshift(head);
@@ -316,9 +320,10 @@ export async function tunnelFetch(url, init = {}, route) {
     try {
       rawSocket = await netProxyConnect(http, route, signal);
     } catch (err) {
-      // The proxy answered with a refusal, or the caller gave up: report that.
-      // The proxy could not be reached at all: go direct (off the office network).
-      if (!err?.proxyUnreachable) throw err;
+      // The caller gave up: report that. The proxy could not be reached (off
+      // the office network) or refused the tunnel (it does not carry this
+      // host): go direct. If that fails too, the error names both.
+      if (!err?.proxyUnreachable && !err?.proxyRefused) throw err;
       proxyNote = err.message;
       if (!route.caFile) {
         try { return await fetch(url, init); }

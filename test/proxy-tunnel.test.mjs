@@ -93,19 +93,54 @@ test('c. the post-tool record goes through the tunnel too', TLS, async () => {
   }
 })
 
-test('d. a proxy refusal denies the unattended tier and names the proxy, never a credential', TLS, async () => {
+test('d. a proxy refusal with no direct route denies the unattended tier as unreachable and names the proxy, never a credential', TLS, async () => {
   respond = ALLOW
   proxy.status = 407
   try {
     const proxyUrl = `http://acpuser:proxysecret@127.0.0.1:${proxy.port}`
-    const { out, deny } = await decide(prePayload(), makeEnv({ proxy: proxyUrl, caFile: CERT }))
+    const env = { ...makeEnv({ proxy: proxyUrl, caFile: CERT }), ACP_GOVERN_BASE: 'https://127.0.0.1:1' }
+    const { out, deny } = await decide(prePayload(), env)
     assert.equal(deny, true)
     assert.equal(out.decision, 'deny')
-    assert.ok(out.reason.includes('proxy 127.0.0.1:'), out.reason)
+    assert.ok(out.reason.includes('Gateway unreachable (proxy 127.0.0.1:'), out.reason)
     assert.ok(out.reason.includes('HTTP 407'), out.reason)
+    assert.ok(out.reason.includes('direct connection also failed'), out.reason)
+    assert.ok(!out.reason.includes('Key rejected'), out.reason)
     assert.ok(!out.reason.includes('gsk_test'), out.reason)
     assert.ok(!out.reason.includes('proxysecret'), out.reason)
     assert.ok(!out.reason.includes('acpuser'), out.reason)
+  } finally {
+    proxy.status = 200
+  }
+})
+
+test('d2. a proxy refusal (407): the policy check goes direct and is allowed', TLS, async () => {
+  respond = ALLOW
+  const connectsBefore = proxy.connects.length
+  const seenBefore = gateway.seen.length
+  proxy.status = 407
+  try {
+    const { out, deny } = await decide(prePayload(), makeEnv({ proxy: proxy.url, caFile: CERT }))
+    assert.equal(out.decision, 'allow')
+    assert.ok(!deny)
+  } finally {
+    proxy.status = 200
+  }
+  assert.ok(proxy.connects.length > connectsBefore, 'the proxy was asked first')
+  assert.equal(gateway.seen.length - seenBefore, 1, 'the check arrived directly')
+})
+
+test('d3. a proxy refusal (403) with no direct route: the interactive tier fails open as unreachable, not as a rejected key', TLS, async () => {
+  respond = ALLOW
+  proxy.status = 403
+  try {
+    const env = { ...makeEnv({ proxy: proxy.url, caFile: CERT }), ACP_GOVERN_BASE: 'https://127.0.0.1:1', ACP_AGENT_TIER: 'interactive' }
+    const { out, deny, warn } = await decide(prePayload(), env)
+    assert.ok(!deny)
+    assert.equal(out.decision, 'allow')
+    assert.ok(warn.includes('UNGOVERNED: gateway unreachable (proxy 127.0.0.1:'), warn)
+    assert.ok(warn.includes('HTTP 403'), warn)
+    assert.ok(!warn.includes('KEY REJECTED'), warn)
   } finally {
     proxy.status = 200
   }
