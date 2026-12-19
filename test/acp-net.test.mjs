@@ -249,8 +249,9 @@ test('11. unreachable proxy and no caFile: the bare fetch goes direct, its failu
       e.cause = { code: 'ECONNREFUSED' }
       throw e
     }
+    // A fresh ~/.acp: the direct 200 above started a proxy skip in `dir`.
     await assert.rejects(
-      acpFetch(url, makeInit(), { env: {}, dir }),
+      acpFetch(url, makeInit(), { env: {}, dir: netDir({ proxy: 'http://127.0.0.1:1', caFile: null }) }),
       /proxy 127\.0\.0\.1:1 unreachable \(.+\); direct connection also failed \(ECONNREFUSED\)/,
     )
 
