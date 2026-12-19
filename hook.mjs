@@ -37,6 +37,12 @@
  * entry; unattended tiers fail CLOSED — nobody is watching, so the block is
  * the safety net. Policy denies are unaffected; this posture only covers the
  * inability to ASK the policy.
+ *
+ * Never-connected: until the policy check has returned a verdict once on this
+ * machine (recorded in ~/.acp/first-contact), an unreachable gateway lets the
+ * call proceed on every tier with a rate-limited "not protected yet" notice
+ * and a lapse line. An operator fail-closed choice (ACP_FAIL_MODE or
+ * ~/.acp/failmode) turns that off; a rejected key (401/403) is unaffected.
  */
 
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, unlinkSync } from 'node:fs'
@@ -359,7 +365,7 @@ export function acpFetch(url, init, opts) {
 }
 // acp-net:end
 
-export const HOOK_VERSION = '0.2.0'
+export const HOOK_VERSION = '0.3.0'
 
 /** 200 KB ceiling on tool output sent for post-hoc scanning (matches the backend). */
 const POST_HOOK_PAYLOAD_CEILING = 200 * 1024
@@ -396,6 +402,77 @@ function lapseLine(fields, env = process.env) {
       JSON.stringify({ at: new Date().toISOString(), client: 'grok-build-hook', ...fields }) + '\n',
     )
   } catch { /* the lapse log is best-effort — never block a call on it */ }
+}
+
+// --- Never-connected posture. ~/.acp/first-contact is written once, the first
+// time the pre-call policy check returns a verdict, and shared by every ACP
+// hook on the machine. Until it exists, an unreachable gateway lets calls
+// proceed on every tier with a rate-limited notice; after, the fail posture
+// below applies unchanged. ---
+const FIRST_CONTACT_FILE = 'first-contact'
+const NOT_PROTECTED_NOTICE_MS = 10 * 60 * 1000
+
+// True only when <dir>/first-contact is cleanly absent. Any other error reads as "connected".
+function neverConnected(dir) {
+  try { lstatSync(join(dir, FIRST_CONTACT_FILE)); return false }
+  catch (e) { return e?.code === 'ENOENT' }
+}
+
+// Called when the policy check returns a verdict. Writes once; never throws; never rewrites.
+function markFirstContact(dir, client) {
+  try {
+    lstatSync(join(dir, FIRST_CONTACT_FILE))
+    return
+  } catch (e) {
+    if (e?.code !== 'ENOENT') return
+  }
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, FIRST_CONTACT_FILE), JSON.stringify({ at: new Date().toISOString(), client }) + '\n', { flag: 'wx' })
+  } catch { /* already there, or not writable: never touch the call path */ }
+}
+
+// True when the notice should be shown now: at most once per 10 minutes per machine.
+// Fails toward showing: an unwritable marker repeats the notice, it never hides it.
+function claimNotProtectedNotice(dir, now = Date.now()) {
+  const marker = join(dir, 'notices', 'not-protected')
+  try {
+    let last = 0
+    try { last = Date.parse(readFileSync(marker, 'utf8').trim()) || 0 } catch { /* absent */ }
+    if (last <= now && now - last < NOT_PROTECTED_NOTICE_MS) return false
+    mkdirSync(join(dir, 'notices'), { recursive: true })
+    writeFileSync(marker, new Date(now).toISOString())
+    return true
+  } catch {
+    return true
+  }
+}
+
+// Operator's explicit choice. Same read order as the other ACP hooks: env first, then the file.
+// Used only to switch the never-connected rule off.
+function operatorFailClosed(dir, env = process.env) {
+  const v = String(env.ACP_FAIL_MODE || '').trim().toLowerCase()
+  if (v === 'open' || v === 'closed') return v === 'closed'
+  try { return readFileSync(join(dir, 'failmode'), 'utf8').trim().toLowerCase() === 'closed' }
+  catch { return false }
+}
+
+export function notProtectedMessage(detail) {
+  const cert = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|certificate/i.test(String(detail))
+  return `[ACP] This machine isn't protected yet: ACP has never been reached from here (${detail}). `
+    + 'This call ran without a policy check and was not recorded. '
+    + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. '
+    + (cert ? "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate. " : '')
+    + 'Unchecked calls are listed in ~/.acp/lapse.log.'
+}
+
+// Reason text for a failed policy check: today's text, plus the system error code when there is one
+// ("fetch failed" alone tells the user nothing; "fetch failed: SELF_SIGNED_CERT_IN_CHAIN" does).
+function failureDetail(err, timeoutText, fallback = 'network error') {
+  if (err?.name === 'AbortError' || err?.name === 'TimeoutError') return timeoutText
+  const msg = err?.message || fallback
+  const code = err?.cause?.code
+  return typeof code === 'string' && !msg.includes(code) ? `${msg}: ${code}` : msg
 }
 
 // True the first time the workspace-deleted notice is asked for in a session,
@@ -699,7 +776,14 @@ export async function decide(payload, env = process.env) {
         deny: true,
       }
     }
-    const detail = error?.name === 'AbortError' ? 'request timed out' : (error?.message ?? 'network error')
+    const detail = failureDetail(error, 'request timed out')
+    const dir = acpDir(env)
+    if (!operatorFailClosed(dir, env) && neverConnected(dir)) {
+      // ACP has never answered from this machine (typically a proxy or
+      // firewall in the way): proceed on every tier with a rate-limited notice.
+      lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail, posture: 'never-connected' }, env)
+      return claimNotProtectedNotice(dir) ? { out: ALLOW, warn: notProtectedMessage(detail) } : { out: ALLOW }
+    }
     if (tier === 'interactive') {
       lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail }, env)
       const warn = `[ACP] ⚠ UNGOVERNED: gateway unreachable (${detail}) — ${call.toolName} proceeded WITHOUT policy check. Lapse logged to ~/.acp/lapse.log.`
@@ -711,6 +795,10 @@ export async function decide(payload, env = process.env) {
         call.event),
       deny: true,
     }
+  }
+
+  if (data?.decision === 'allow' || data?.decision === 'deny' || data?.decision === 'ask') {
+    markFirstContact(acpDir(env), headers['X-GS-Client'])
   }
 
   bump(call.sessionId, 'calls')
