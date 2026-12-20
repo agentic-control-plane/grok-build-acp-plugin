@@ -148,6 +148,54 @@ test('d3. a proxy refusal (403) with no direct route: the interactive tier fails
   }
 })
 
+test('d4. proxy refused, and ACP rejects the key on the direct attempt: the key-rejected outcome', TLS, async () => {
+  respond = () => ({ status: 401, json: { ok: false, reason: 'unauthenticated' } })
+  const seenBefore = gateway.seen.length
+  proxy.status = 407
+  try {
+    const { out, deny } = await decide(prePayload(), makeEnv({ proxy: proxy.url, caFile: CERT }))
+    assert.equal(deny, true)
+    assert.equal(out.decision, 'deny')
+    assert.ok(out.reason.includes('Key rejected (HTTP 401)'), out.reason)
+  } finally {
+    proxy.status = 200
+    respond = ALLOW
+  }
+  assert.equal(gateway.seen.length - seenBefore, 1, 'the check arrived directly, once')
+})
+
+for (const status of [401, 403]) {
+  test(`d5. proxy refused, and a ${status} block page on the direct attempt: the unreachable outcome, not a rejected key`, TLS, async () => {
+    respond = () => ({ status, raw: '<html>Blocked by your network administrator</html>', type: 'text/html' })
+    proxy.status = 407
+    try {
+      const { out, deny } = await decide(prePayload(), makeEnv({ proxy: proxy.url, caFile: CERT }))
+      assert.equal(deny, true)
+      assert.equal(out.decision, 'deny')
+      assert.ok(out.reason.includes('Gateway unreachable'), out.reason)
+      assert.ok(out.reason.includes(`direct connection got HTTP ${status} that is not from ACP`), out.reason)
+      assert.ok(!out.reason.includes('Key rejected'), out.reason)
+      assert.ok(!out.reason.includes('gsk_test'), out.reason)
+    } finally {
+      proxy.status = 200
+      respond = ALLOW
+    }
+  })
+}
+
+test('d6. through a working proxy (the normal path), a 401 without ACP\'s body is still the key-rejected outcome, as before', TLS, async () => {
+  respond = () => ({ status: 401, raw: '', type: 'text/plain' })
+  const connectsBefore = proxy.connects.length
+  try {
+    const { out, deny } = await decide(prePayload(), makeEnv({ proxy: proxy.url, caFile: CERT }))
+    assert.equal(deny, true)
+    assert.ok(out.reason.includes('Key rejected (HTTP 401)'), out.reason)
+  } finally {
+    respond = ALLOW
+  }
+  assert.ok(proxy.connects.length > connectsBefore, 'the check went through the proxy')
+})
+
 test('e. caFile only: allowed, direct, and the proxy sees nothing', TLS, async () => {
   respond = ALLOW
   const connectsBefore = proxy.connects.length
