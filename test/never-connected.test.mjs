@@ -15,9 +15,8 @@ const SEED = '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n'
 
 // The exact notice for a timed-out check (no certificate sentence).
 const TIMEOUT_NOTICE = "[ACP] This machine isn't protected yet: ACP has never been reached from here (request timed out). "
-  + 'This call ran without a policy check and was not recorded. '
-  + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. '
-  + 'Unchecked calls are listed in ~/.acp/lapse.log.'
+  + 'This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '
+  + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer.'
 
 // handler(req, res) answers; null = a dead gateway that accepts and never answers.
 async function withGateway(handler, fn) {
@@ -149,6 +148,29 @@ test('7. 503 on a never-connected machine, unattended: allowed with the notice',
   assert.ok(!existsSync(fc(home)))
 })
 
+test('7b. 404 / 407 / 429 on a never-connected machine, unattended: allowed with the notice, no first-contact', async () => {
+  for (const status of [404, 407, 429]) {
+    const home = tmpHome()
+    const r = await withGateway(reply(status, { error: 'x' }), (base) => decide(payload(), env(home, base)))
+    assert.equal(r.out.decision, 'allow', String(status))
+    assert.ok(!r.deny)
+    assert.match(r.warn, /^\[ACP\] This machine isn't protected yet/)
+    assert.ok(!existsSync(fc(home)))
+    assert.equal(lapses(home)[0].posture, 'never-connected')
+  }
+})
+
+test('7c. a 200 HTML page (captive portal) on a never-connected machine: allowed with the notice, no first-contact', async () => {
+  const home = tmpHome()
+  const portal = (req, res) => { res.statusCode = 200; res.setHeader('content-type', 'text/html'); res.end('<html><body>Sign in to the network</body></html>') }
+  const r = await withGateway(portal, (base) => decide(payload(), env(home, base)))
+  assert.equal(r.out.decision, 'allow')
+  assert.ok(!r.deny)
+  assert.match(r.warn, /^\[ACP\] This machine isn't protected yet/)
+  assert.ok(!existsSync(fc(home)))
+  assert.equal(lapses(home)[0].posture, 'never-connected')
+})
+
 test('8. operator fail-closed keeps unattended tiers denied on a never-connected machine', async () => {
   await dead(async (base) => {
     const fileHome = tmpHome()
@@ -202,10 +224,9 @@ test('12. an untrusted certificate adds the company-certificate sentence', () =>
   const msg = notProtectedMessage('fetch failed: SELF_SIGNED_CERT_IN_CHAIN')
   assert.equal(msg,
     "[ACP] This machine isn't protected yet: ACP has never been reached from here (fetch failed: SELF_SIGNED_CERT_IN_CHAIN). "
-    + 'This call ran without a policy check and was not recorded. '
+    + 'This call was not checked by ACP; it is listed in ~/.acp/lapse.log. '
     + 'Check that your network allows https://govern.agenticcontrolplane.com (a proxy or firewall may be blocking it), then re-run the installer. '
-    + "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate. "
-    + 'Unchecked calls are listed in ~/.acp/lapse.log.')
+    + "The certificate was not trusted, which usually means a company proxy inspects HTTPS: re-running the installer lets it pick up your company's certificate.")
   assert.equal(notProtectedMessage('request timed out'), TIMEOUT_NOTICE)
 })
 
