@@ -42,10 +42,12 @@
  * machine (recorded in ~/.acp/first-contact), an unreachable gateway lets the
  * call proceed on every tier with a rate-limited "not protected yet" notice
  * and a lapse line. An operator fail-closed choice (ACP_FAIL_MODE or
- * ~/.acp/failmode) turns that off; a rejected key (401/403) is unaffected.
+ * ~/.acp/failmode, or a failmode file that cannot be read) turns that off, as
+ * does an ~/.acp that cannot be written; a rejected key (401/403) is
+ * unaffected. A 4xx that carries an ACP deny or ask is a verdict, not an outage.
  */
 
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, unlinkSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, constants } from 'node:fs'
+import { accessSync, appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, unlinkSync, openSync, fstatSync, closeSync, writeSync, fchmodSync, renameSync, constants } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -616,7 +618,28 @@ function operatorFailClosed(dir, env = process.env) {
   const v = String(env.ACP_FAIL_MODE || '').trim().toLowerCase()
   if (v === 'open' || v === 'closed') return v === 'closed'
   try { return readFileSync(join(dir, 'failmode'), 'utf8').trim().toLowerCase() === 'closed' }
-  catch { return false }
+  // Missing file: no choice made. A file that exists but cannot be read may
+  // say "closed", so it counts as closed.
+  catch (e) { return e?.code !== 'ENOENT' }
+}
+
+// Writes the never-connected lapse line. True only when ~/.acp is writable (so
+// the first verdict can ever write first-contact) and the line was written;
+// otherwise the machine could stay "never connected" for good, and the caller
+// applies today's outage posture instead.
+function logNeverConnected(fields, env = process.env) {
+  try {
+    const dir = acpDir(env)
+    mkdirSync(dir, { recursive: true })
+    accessSync(dir, constants.W_OK)
+    appendFileSync(
+      join(dir, 'lapse.log'),
+      JSON.stringify({ at: new Date().toISOString(), client: 'grok-build-hook', ...fields, posture: 'never-connected' }) + '\n',
+    )
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function notProtectedMessage(detail) {
@@ -785,6 +808,9 @@ async function post(base, headers, path, payload, timeoutMs, env = process.env) 
       if (res.status >= 400 && res.status < 500) {
         // A 4xx body may carry a machine-readable `code` (workspace_deleted).
         const errBody = await res.json().catch(() => null)
+        // A 4xx that carries an ACP deny or ask (a rate limit, a policy 403)
+        // is a verdict: hand it back to be applied like any other answer.
+        if (errBody?.decision === 'deny' || errBody?.decision === 'ask') return errBody
         if (typeof errBody?.code === 'string') err.acpCode = errBody.code
       }
       throw err
@@ -939,10 +965,10 @@ export async function decide(payload, env = process.env) {
     }
     const detail = failureDetail(error, 'request timed out')
     const dir = acpDir(env)
-    if (!operatorFailClosed(dir, env) && neverConnected(dir)) {
+    if (!operatorFailClosed(dir, env) && neverConnected(dir)
+      && logNeverConnected({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail }, env)) {
       // ACP has never answered from this machine (typically a proxy or
       // firewall in the way): proceed on every tier with a rate-limited notice.
-      lapseLine({ kind: 'UNGOVERNED', tool: call.toolName, tier, detail, posture: 'never-connected' }, env)
       return claimNotProtectedNotice(dir) ? { out: ALLOW, warn: notProtectedMessage(detail) } : { out: ALLOW }
     }
     if (tier === 'interactive') {

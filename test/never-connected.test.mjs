@@ -5,7 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -245,4 +245,79 @@ test('13. ACP_FAIL_MODE other than open/closed is ignored and the failmode file 
     assert.equal(open.out.decision, 'allow')
     assert.match(open.warn, /isn't protected yet/)
   })
+})
+
+test('14. a 429 / 403 carrying an ACP deny on a never-connected machine: the verdict applies and first-contact is written', async () => {
+  for (const status of [429, 403]) {
+    const home = tmpHome()
+    const r = await withGateway(reply(status, { decision: 'deny', reason: 'rate' }), (base) => decide(payload(), env(home, base)))
+    assert.equal(r.deny, true, String(status))
+    assert.match(r.out.reason, /Denied by policy: rate/)
+    assert.doesNotMatch(r.out.reason, /Key rejected|unreachable/i)
+    assert.ok(existsSync(fc(home)), String(status))
+    assert.ok(!existsSync(join(home, '.acp', 'lapse.log')))
+  }
+})
+
+test('14b. a 4xx carrying an ACP ask on a never-connected machine: held for approval, first-contact written', async () => {
+  const home = tmpHome()
+  const r = await withGateway(reply(429, { decision: 'ask', reason: 'needs a human' }), (base) => decide(payload('default'), env(home, base)))
+  assert.equal(r.deny, true)
+  assert.match(r.out.reason, /Approval required: needs a human/)
+  assert.ok(existsSync(fc(home)))
+})
+
+test('15. a 403 block page with no verdict on a never-connected machine: unchanged, no first-contact', async () => {
+  const home = tmpHome()
+  const page = (req, res) => { res.statusCode = 403; res.setHeader('content-type', 'text/html'); res.end('<html><body>Blocked by policy</body></html>') }
+  const r = await withGateway(page, (base) => decide(payload(), env(home, base)))
+  assert.equal(r.deny, true)
+  assert.match(r.out.reason, /Key rejected \(HTTP 403\)/)
+  assert.ok(!existsSync(fc(home)))
+
+  const emptyHome = tmpHome()
+  const empty = (req, res) => { res.statusCode = 429; res.end() }
+  const e = await withGateway(empty, (base) => decide(payload(), env(emptyHome, base)))
+  assert.equal(e.out.decision, 'allow')
+  assert.match(e.warn, /isn't protected yet/)
+  assert.ok(!existsSync(fc(emptyHome)))
+})
+
+test('16. never connected but ~/.acp is not writable: unattended tiers blocked as today', async (t) => {
+  if (process.getuid?.() === 0) { t.diagnostic('root ignores directory permissions'); return }
+  const home = tmpHome()
+  writeFileSync(join(home, '.acp', 'lapse.log'), '')
+  chmodSync(join(home, '.acp', 'lapse.log'), 0o666)
+  chmodSync(join(home, '.acp'), 0o555)
+  try {
+    const r = await dead((base) => decide(payload(), env(home, base)))
+    assert.equal(r.deny, true)
+    assert.match(r.out.reason, /stays blocked/)
+    assert.equal(readFileSync(join(home, '.acp', 'lapse.log'), 'utf8'), '')
+  } finally {
+    chmodSync(join(home, '.acp'), 0o755)
+  }
+})
+
+test('16b. never connected but the lapse line cannot be written: unattended tiers blocked as today', async () => {
+  const home = tmpHome()
+  mkdirSync(join(home, '.acp', 'lapse.log'))
+  const r = await dead((base) => decide(payload(), env(home, base)))
+  assert.equal(r.deny, true)
+  assert.match(r.out.reason, /stays blocked/)
+})
+
+test('17. an unreadable ~/.acp/failmode counts as closed: unattended tiers blocked', async (t) => {
+  if (process.getuid?.() === 0) { t.diagnostic('root ignores file permissions'); return }
+  const home = tmpHome()
+  writeFileSync(join(home, '.acp', 'failmode'), 'open\n')
+  chmodSync(join(home, '.acp', 'failmode'), 0o000)
+  try {
+    const r = await dead((base) => decide(payload(), env(home, base)))
+    assert.equal(r.deny, true)
+    assert.match(r.out.reason, /stays blocked/)
+    assert.ok(!existsSync(join(home, '.acp', 'lapse.log')) || !readFileSync(join(home, '.acp', 'lapse.log'), 'utf8').includes('never-connected'))
+  } finally {
+    chmodSync(join(home, '.acp', 'failmode'), 0o644)
+  }
 })

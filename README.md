@@ -46,7 +46,7 @@ Grok Build hooks are **fail-open by design**: a timed-out, crashed, or malformed
 
 - **Interactive sessions** (`default`/`plan`/`auto`) fail **open**, loudly: `[ACP] ⚠ UNGOVERNED` on stderr and a durable line in `~/.acp/lapse.log`.
 - **Unattended tiers** (`bypassPermissions`, `dontAsk`, or `CI` set) fail **closed**. A headless run with none of those signals counts as interactive. Nobody is watching, so the block is the safety net.
-- On a machine that has never had an answer from ACP (no `~/.acp/first-contact`), every tier proceeds with a "not protected yet" notice and a `lapse.log` line, unless `ACP_FAIL_MODE=closed` or `~/.acp/failmode` says `closed`. Runners whose home directory does not persist between jobs (fresh CI runners, containers) never keep `first-contact`, so set `ACP_FAIL_MODE=closed` there to keep unattended runs blocked when ACP cannot be reached.
+- On a machine that has never had an answer from ACP (no `~/.acp/first-contact`), every tier proceeds with a "not protected yet" notice and a `lapse.log` line, unless `ACP_FAIL_MODE=closed` or `~/.acp/failmode` says `closed` (or cannot be read), or `~/.acp` cannot be written. Runners whose home directory does not persist between jobs (fresh CI runners, containers) never keep `first-contact`, so set `ACP_FAIL_MODE=closed` there to keep unattended runs blocked when ACP cannot be reached.
 - There is one retry on transport failure before the posture applies (cold starts answer on the second try). HTTP error statuses are the server answering and are never retried.
 - The registered hook timeout (30s) sits far above the internal 4s decision budget, so this hook's posture decides the outcome, not Grok's fail-open timer.
 
