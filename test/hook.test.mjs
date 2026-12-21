@@ -48,6 +48,8 @@ function makeEnv(extra = {}) {
   const home = mkdtempSync(join(tmpdir(), 'grok-acp-test-'))
   mkdirSync(join(home, '.acp'), { recursive: true })
   writeFileSync(join(home, '.acp', 'credentials'), 'test-token')
+  // A machine that has reached ACP before: the unreachable posture applies.
+  writeFileSync(join(home, '.acp', 'first-contact'), '{"at":"2026-01-01T00:00:00.000Z","client":"test/0"}\n')
   return {
     HOME: home,
     ACP_GOVERN_BASE: baseUrl,
