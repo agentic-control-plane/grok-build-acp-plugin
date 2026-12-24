@@ -9,10 +9,14 @@ Before any tool runs, ACP is consulted via `/govern/tool-use`; after it runs, th
 ## Install
 
 ```bash
-curl -fsSL https://agenticcontrolplane.com/install.sh | bash
+curl -fsSL https://agenticcontrolplane.com/install.sh | bash -s -- --only=grok
 ```
 
-The installer detects Grok Build, places the hook at `~/.acp/hooks/grok-build/hook.mjs`, and registers it in `~/.grok/hooks/acp.json` (user-global, so there is no per-project trust prompt). Manual install:
+The installer detects Grok Build, places the hook at `~/.acp/hooks/grok-build/hook.mjs`, and registers it in `~/.grok/hooks/acp.json` (user-global, so there is no per-project trust prompt).
+
+**Verify it:** In a fresh Grok Build session, ask the agent to run `pwd` using `run_terminal_command`. Check the decision in [Activity → Calls](https://cloud.agenticcontrolplane.com/activity). The session-end receipt also links to the review. If the command ran but ACP reported `UNGOVERNED`, it wasn’t a successful policy check.
+
+### Manual install
 
 ```bash
 mkdir -p ~/.acp/hooks/grok-build ~/.grok/hooks
